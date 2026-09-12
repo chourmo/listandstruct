@@ -4,7 +4,7 @@ import pandas as pd
 import pyarrow as pa
 import pytest
 
-from listandstruct import list_array, struct_array
+from listandstruct import hash_list_array, list_array, struct_array
 
 
 def test_struct_array_creation():
@@ -160,3 +160,74 @@ def test_empty_dataframe_struct():
 
     assert len(result) == 0
     assert isinstance(result, pd.Series)
+
+
+def test_hash_list_array_order_sensitive():
+    """Test that reordered lists produce different hashes, duplicates match."""
+    arr = pa.array(
+        [[1, 2, 3], [3, 2, 1], [1, 2, 3], [1, 2]],
+        type=pa.list_(pa.int64()),
+    )
+    result = hash_list_array(arr)
+
+    assert isinstance(result, pa.Array)
+    assert result[0].as_py() == result[2].as_py()
+    assert result[0].as_py() != result[1].as_py()
+    assert result[0].as_py() != result[3].as_py()
+
+
+def test_hash_list_array_null_and_empty():
+    """Test null lists and empty lists are handled distinctly."""
+    arr = pa.array([None, [], [0]], type=pa.list_(pa.int64()))
+    result = hash_list_array(arr)
+
+    assert result[0].as_py() is None
+    assert result[1].as_py() != result[2].as_py()
+
+
+def test_hash_list_array_int32():
+    """Test hashing works natively for int32 lists."""
+    arr = pa.array([[1, 2, 3], [3, 2, 1], [1, 2, 3]], type=pa.list_(pa.int32()))
+    result = hash_list_array(arr)
+
+    assert result[0].as_py() == result[2].as_py()
+    assert result[0].as_py() != result[1].as_py()
+
+
+def test_hash_list_array_series():
+    """Test hash_list_array on a pandas Series preserves index and dtype."""
+    s = pd.Series(
+        [[10, 20], [20, 10], [10, 20]],
+        dtype=pd.ArrowDtype(pa.list_(pa.int64())),
+        index=["a", "b", "c"],
+    )
+    result = hash_list_array(s)
+
+    assert isinstance(result, pd.Series)
+    assert list(result.index) == ["a", "b", "c"]
+    assert result.dtype == "uint64[pyarrow]"
+    assert result.iloc[0] == result.iloc[2]
+    assert result.iloc[0] != result.iloc[1]
+
+
+def test_hash_list_array_accessor():
+    """Test the .listarray.hash() accessor matches the top-level function."""
+    s = pd.Series(
+        [[1, 2], [2, 1], [1, 2]],
+        dtype=pd.ArrowDtype(pa.list_(pa.int64())),
+    )
+    accessor_result = s.listarray.hash()
+    function_result = hash_list_array(s)
+
+    pd.testing.assert_series_equal(accessor_result, function_result)
+
+
+def test_hash_list_array_fixed_size_and_large_list():
+    """Test FixedSizeListArray and LargeListArray produce the same hashes as ListArray."""
+    base = pa.array([[1, 2], [2, 1], [1, 2]], type=pa.list_(pa.int64()))
+    fixed = pa.array([[1, 2], [2, 1], [1, 2]], type=pa.list_(pa.int64(), 2))
+    large = pa.array([[1, 2], [2, 1], [1, 2]], type=pa.large_list(pa.int64()))
+
+    base_result = hash_list_array(base).to_pylist()
+    assert hash_list_array(fixed).to_pylist() == base_result
+    assert hash_list_array(large).to_pylist() == base_result

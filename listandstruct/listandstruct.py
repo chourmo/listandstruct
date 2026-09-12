@@ -1,52 +1,95 @@
 """listandstruct package."""
 
-from collections.abc import Callable  # noqa: TC003
+import hashlib
+from collections.abc import Callable
 from functools import cached_property
-from typing import Optional
 
 import numpy as np
 import pandas as pd
 import pyarrow as pa
 import pyarrow.compute as pc
 
-__all__ = ["struct_array", "list_array", "ArrowStructArray", "ArrowListArray"]
+
+def _array_from_series(df: pd.Series) -> pa.Array:
+    """Return a pyarrow array from a pandas Series."""
+    if isinstance(df, pd.Series):
+        _arr = pa.array(df, from_pandas=True)
+    elif isinstance(df, pa.Array):
+        _arr = df
+    else:
+        raise TypeError(f"{df} must be a Series or an Array")
+
+    if isinstance(_arr, pa.ChunkedArray):
+        _arr = _arr.combine_chunks()
+    return _arr
 
 
-def struct_array(df: pd.DataFrame) -> pa.Array:
+def _multicolumn_subset(columns, level, column_to_keep):
+    """Return a MultiIndex with only the columns to keep."""
+    return columns[columns.get_level_values(level) == column_to_keep][0]
+
+
+def is_struct(df: pd.Series) -> bool:
+    """Test if df is a Series of StructArrays."""
+    if isinstance(df, pd.Series) and isinstance(df.dtype, pd.ArrowDtype):
+        return isinstance(df.dtype.pyarrow_dtype, pa.StructType)
+    else:
+        return False
+
+
+def _flat_structarray(
+    df: pd.DataFrame,
+    columns: list[str] | pd.MultiIndex | None = None,
+    level: int = 0,
+):
+    """Return a structured array from a dataframe, with optional columns and level"""
+    if columns is None:
+        columns = df.columns
+    names = list(columns.unique(level=level))
+    if isinstance(columns, pd.MultiIndex):
+        arrays = [
+            _array_from_series(df[_multicolumn_subset(columns, level, col)])
+            for col in names
+        ]
+    else:
+        arrays = [_array_from_series(df[col]) for col in names]
+    mask = pa.array(df[columns].isna().all(axis=1))
+    return pa.StructArray.from_arrays(arrays, names=names, mask=mask)
+
+
+def struct_array(df: pd.DataFrame, columns=None, level: int = 0):
+    """Recursively construct a struct array from a dataframe with MultiIndex columns. Each level of the MultiIndex becomes a nested struct in the resulting Arrow StructArray.
+
+    Args:
+        df (pd.DataFrame): The input DataFrame with MultiIndex columns.
+        columns (pd.MultiIndex, optional): The MultiIndex columns to process. If None, the function uses df.columns.
+        level (int, optional): The current level of the MultiIndex being processed. Defaults to 0.
+    Returns:
+        pd.Series: A Series containing the nested StructArray, with dtype set to ArrowDtype.
     """
-    Convert a pandas DataFrame to a PyArrow StructArray wrapped in a pandas Series.
+    if columns is None:
+        columns = df.columns
 
-    This function takes a DataFrame and transforms it into a StructArray, where each row
-    becomes a struct containing all columns as fields. The result is returned as a pandas
-    Series with PyArrow struct dtype.
+    # Simple index
+    if not isinstance(df.columns, pd.MultiIndex):
+        array = _flat_structarray(df)
+        return pd.Series(array, dtype=pd.ArrowDtype(array.type))
 
-    Parameters
-    ----------
-    df : pd.DataFrame
-        Input DataFrame to be converted to a StructArray.
+    # Last level: create struct with actual columns
+    if level == columns.nlevels - 1:
+        return _flat_structarray(df, columns, level=level)
 
-    Returns
-    -------
-    pd.Series
-        A pandas Series containing PyArrow StructArray elements, where each element
-        is a struct with fields corresponding to the DataFrame columns. The Series
-        maintains the original DataFrame's index and has ArrowDtype of the struct type.
-
-    Notes
-    -----
-    The function preserves the DataFrame index in the returned Series.
-    Column dtypes are converted to their PyArrow equivalents automatically.
-    """
-    names = list(df.columns)
-    # OLD: two passes over columns (values then types)
-    # values = [pa.array(df[col], from_pandas=True) for col in names]
-    # stype = pa.struct({col: df[col].dtype.pyarrow_dtype for col in df.columns})
-    # NEW: single pass — infer struct type from already-converted arrays
-    values = [pa.array(df[col], from_pandas=True) for col in names]
-    stype = pa.struct({col: values[i].type for i, col in enumerate(names)})
-    structarray = pa.StructArray.from_arrays(arrays=values, type=stype)
-    result = pd.Series(structarray, index=df.index, dtype=pd.ArrowDtype(stype))
-    return result
+    else:
+        arrays = []
+        mask = pa.array(df[columns].isna().all(axis=1))
+        names = list(columns.unique(level=level))
+        for col in names:
+            subset = columns[columns.get_level_values(level) == col]
+            arrays.append(struct_array(df, subset, level + 1))
+        array = pa.StructArray.from_arrays(arrays, names=names, mask=mask)
+        if level > 0:
+            return array
+        return pd.Series(array, dtype=pd.ArrowDtype(array.type))
 
 
 @pd.api.extensions.register_series_accessor("structarray")
@@ -61,19 +104,12 @@ class ArrowStructArray:
     def _validate(obj):
         """Validate obj is a series with pyarrow.list_ data."""
         if not isinstance(obj, pd.Series):
-            raise AttributeError("Data must be a pd.Series")
+            raise TypeError("Data must be a pd.Series")
         if not isinstance(obj.dtype.pyarrow_dtype, pa.StructType):
-            raise AttributeError("Data arrow type must be StructArray")
+            raise TypeError("Data arrow type must be StructArray")
 
     def expand(self) -> pd.DataFrame:
         """Convert a Series of StructArray to a DataFrame."""
-        # OLD: unnecessary explode() (no-op on struct series) + round-trip through .values
-        # expanded = self._obj.explode()
-        # index = expanded.index
-        # struct_array = pa.Table.from_struct_array(pa.array(expanded.values))
-        # struct_df = struct_array.to_pandas(types_mapper=pd.ArrowDtype)
-        # struct_df.index = index
-        # NEW: convert directly, skipping the explode and numpy .values round-trip
         index = self._obj.index
         struct_table = pa.Table.from_struct_array(pa.array(self._obj, from_pandas=True))
         struct_df = struct_table.to_pandas(types_mapper=pd.ArrowDtype)
@@ -85,10 +121,18 @@ class ArrowStructArray:
 # ListArray creation and pandas Extension
 
 
+def is_list(df: pd.Series) -> bool:
+    """Test if df is a Series of ListArrays."""
+    if isinstance(df, pd.Series) and isinstance(df.dtype, pd.ArrowDtype):
+        return isinstance(df.dtype.pyarrow_dtype, pa.ListType)
+    else:
+        return False
+
+
 def list_array(
     df: pd.Series | pa.Array,
-    ids: Optional[pd.Series | pa.Array] = None,
-    offsets: Optional[pd.Series | pa.Array] = None,
+    ids: pd.Series | pa.Array | None = None,
+    offsets: pd.Series | pa.Array | None = None,
     ignore_index: bool = True,
 ) -> pd.Series:
     """Create a ListArray Series.
@@ -106,15 +150,7 @@ def list_array(
     if ids is None and offsets is None:
         raise ValueError("ids or offsets must not be None")
 
-    if isinstance(df, pd.Series):
-        array = pa.array(df, from_pandas=True)
-    elif isinstance(df, pa.ChunkedArray):
-        array = df.combine_chunks()
-    elif isinstance(df, pa.Array):
-        array = df
-    else:
-        raise ValueError(f"{df} must be an array or a Series ")
-
+    array = _array_from_series(df)
     dtype = pd.ArrowDtype(pa.list_(array.type))
 
     if offsets is None and ids is not None:
@@ -124,7 +160,7 @@ def list_array(
     elif offsets is not None and isinstance(offsets, pa.Array):
         offs = offsets
     else:
-        raise ValueError(f"{offsets} must be an array or a Series ")
+        raise TypeError(f"{offsets} must be an array or a Series ")
 
     array = pa.ListArray.from_arrays(values=array, offsets=offs)
 
@@ -138,6 +174,148 @@ def list_array(
         return pd.Series(data=array, dtype=dtype, index=index.values)
 
     return pd.Series(data=array, dtype=dtype)
+
+
+def hash_list_array(
+    df: pd.Series | pa.Array | pa.ChunkedArray,
+    dtype: str | pa.DataType = "uint64[pyarrow]",
+    seed: int = 0,
+) -> pd.Series | pa.Array:
+    """Hash a ListArray of int32 or int64 values so that each list has a unique value, taking integer order into account.
+
+    int32/uint32 and int64/uint64 values are hashed directly from their native
+    byte width; other integer widths are cast to int64 first. Lists that only
+    differ by the order of their values produce different hashes.
+
+    Arguments:
+        df : a pandas Series of ListArrays, or a pyarrow ListArray, LargeListArray,
+            FixedSizeListArray or ChunkedArray of int32/int64 values
+        dtype : target dtype for the returned hashes, used if df is a Series
+        seed : optional integer seed for the hash function
+
+    Return:
+        a Series of hashes with same index as df if df is a Series,
+        else a pyarrow UInt64Array
+    """
+    key = seed.to_bytes(8, "little") if seed else b""
+
+    is_series = isinstance(df, pd.Series)
+    index = df.index if is_series else None
+
+    if is_series:
+        if isinstance(df.dtype, pd.ArrowDtype) or hasattr(df.array, "_pa_array"):
+            pa_arr = df.array._pa_array
+        else:
+            pa_arr = pa.array(df)
+    elif isinstance(df, (pa.Array, pa.ChunkedArray)):
+        pa_arr = df
+    else:
+        pa_arr = pa.array(df)
+
+    if isinstance(pa_arr, pa.ChunkedArray):
+        pa_arr = pa_arr.combine_chunks()
+
+    if not (
+        pa.types.is_list(pa_arr.type)
+        or pa.types.is_large_list(pa_arr.type)
+        or pa.types.is_fixed_size_list(pa_arr.type)
+    ):
+        raise TypeError(f"Expected a ListArray, got {pa_arr.type}")
+
+    n = len(pa_arr)
+    if n == 0:
+        res_arr = pa.array([], type=pa.uint64())
+        if is_series:
+            series_dtype = (
+                pd.ArrowDtype(dtype) if isinstance(dtype, pa.DataType) else dtype
+            )
+            return pd.Series(
+                pd.arrays.ArrowExtensionArray(res_arr), index=index
+            ).astype(series_dtype)
+        if isinstance(dtype, pa.DataType):
+            return res_arr.cast(dtype)
+        if isinstance(dtype, str) and "[pyarrow]" in dtype:
+            cleaned = dtype.replace("[pyarrow]", "")
+            if hasattr(pa, cleaned):
+                return res_arr.cast(getattr(pa, cleaned)())
+        return res_arr
+
+    null_mask = (
+        pa_arr.is_null().to_numpy(zero_copy_only=False)
+        if pa_arr.null_count > 0
+        else None
+    )
+
+    if isinstance(pa_arr, (pa.ListArray, pa.LargeListArray)):
+        offsets = pa_arr.offsets.to_numpy(zero_copy_only=False)
+        values = pa_arr.values
+    elif isinstance(pa_arr, pa.FixedSizeListArray):
+        list_size = pa_arr.type.list_size
+        start_idx = pa_arr.offset * list_size
+        offsets = np.arange(
+            start_idx, start_idx + (n + 1) * list_size, list_size, dtype=np.int64
+        )
+        values = pa_arr.values
+
+    # int32/uint32 and int64/uint64 are hashed directly from their native byte
+    # width; other integer widths (e.g. int8, int16) are cast to int64 first.
+    native_types = (
+        pa.types.is_int32(values.type),
+        pa.types.is_uint32(values.type),
+        pa.types.is_int64(values.type),
+        pa.types.is_uint64(values.type),
+    )
+    if not any(native_types):
+        values = values.cast(pa.int64())
+    itemsize = values.type.bit_width // 8
+
+    if values.null_count == 0:
+        v_np = values.to_numpy(zero_copy_only=False)
+        raw_bytes = memoryview(v_np).cast("B")
+        hashes = np.empty(n, dtype=np.uint64)
+        for i in range(n):
+            if null_mask is not None and null_mask[i]:
+                continue
+            s = int(offsets[i]) * itemsize
+            e = int(offsets[i + 1]) * itemsize
+            h = hashlib.blake2b(raw_bytes[s:e], digest_size=8, key=key).digest()
+            hashes[i] = int.from_bytes(h, "little")
+    else:
+        hashes = np.empty(n, dtype=np.uint64)
+        for i in range(n):
+            if null_mask is not None and null_mask[i]:
+                continue
+            sub = pa_arr[i].as_py()
+            sub_bytes = b"".join(
+                b"\x01" + int(x).to_bytes(8, "little", signed=True)
+                if x is not None
+                else b"\x00" * 9
+                for x in sub
+            )
+            h = hashlib.blake2b(sub_bytes, digest_size=8, key=key).digest()
+            hashes[i] = int.from_bytes(h, "little")
+
+    if null_mask is not None and pa_arr.null_count > 0:
+        res_arr = pa.array(hashes, mask=null_mask, type=pa.uint64())
+    else:
+        res_arr = pa.array(hashes, type=pa.uint64())
+
+    if is_series:
+        series_dtype = (
+            pd.ArrowDtype(dtype) if isinstance(dtype, pa.DataType) else dtype
+        )
+        return pd.Series(pd.arrays.ArrowExtensionArray(res_arr), index=index).astype(
+            series_dtype
+        )
+
+    if isinstance(dtype, pa.DataType):
+        return res_arr.cast(dtype)
+    elif isinstance(dtype, str) and "[pyarrow]" in dtype:
+        cleaned = dtype.replace("[pyarrow]", "")
+        if hasattr(pa, cleaned):
+            return res_arr.cast(getattr(pa, cleaned)())
+
+    return res_arr
 
 
 ##----------------------------------------------------------------------------------------
@@ -167,7 +345,9 @@ def _offsets(df: pd.Series | pd.DataFrame) -> pa.Array:
         columns = [pa.array(df[col], from_pandas=True) for col in df.columns]
         changes = pc.fill_null(pc.not_equal(columns[0][1:], columns[0][:-1]), True)
         for col in columns[1:]:
-            changes = pc.or_(changes, pc.fill_null(pc.not_equal(col[1:], col[:-1]), True))
+            changes = pc.or_(
+                changes, pc.fill_null(pc.not_equal(col[1:], col[:-1]), True)
+            )
     else:
         arr = pa.array(df, from_pandas=True)
         changes = pc.fill_null(pc.not_equal(arr[1:], arr[:-1]), True)
@@ -216,16 +396,6 @@ def _flatten(array: pa.Array) -> pa.Array:
     if dummy is None:
         return arr2
 
-    # OLD: fill remaining inner nulls then round-trip through pandas to replace dummy sentinel
-    # arr2 = pc.fill_null(arr2, dummy)
-    # # replacing values by na seems impossible in pyarrow, use pandas
-    # df = arr2.to_pandas(types_mapper=pd.ArrowDtype)
-    # df.loc[df == dummy] = pd.NA
-    # return pa.array(df, from_pandas=True)
-
-    # NEW: replace dummy sentinel directly in PyArrow.
-    # pc.equal returns null when arr2[i] is null, and pc.if_else with a null condition
-    # outputs null — so existing null values within lists are preserved correctly.
     return pc.if_else(pc.equal(arr2, dummy), pa.scalar(None, type=arr2.type), arr2)
 
 
@@ -324,7 +494,7 @@ def _get_at(array: pa.Array, position: int | pa.Array | pd.Series) -> pa.Array:
         df.loc[df < 0] = df + lengths
         new_pos = pa.array(df, from_pandas=True)
 
-    elif isinstance(position, pa.Array):
+    elif isinstance(position, (pa.Array, pa.ChunkedArray)):
         negative_pos = pc.add(lengths, position)
         new_pos = pc.if_else(pc.less(position, 0), negative_pos, position)
 
@@ -362,9 +532,9 @@ class ArrowListArray:
     def _validate(self, obj):
         """Validate obj is a series with pyarrow.list_ data."""
         if not isinstance(obj, pd.Series):
-            raise AttributeError("Data must be a pd.Series")
+            raise TypeError("Data must be a pd.Series")
         if not _is_list_series(obj):
-            raise AttributeError("Data arrow type must be ListArray")
+            raise TypeError("Data arrow type must be ListArray")
 
     @cached_property
     def array(self):
@@ -442,25 +612,25 @@ class ArrowListArray:
             raise ValueError("Other must be a Series of ListArrays or a ListArray")
 
         if scalar and isinstance(other, (int, float)):
-            return None
+            return True
 
         if isinstance(other, pd.Series) and _is_list_series(other):
             if not length:
-                return None
+                return True
             _length = pa.array(other, from_pandas=True).value_lengths()
             if self.value_lengths == _length:
-                return None
+                return True
             else:
                 raise ValueError("Each array length does not match")
         elif isinstance(other, pd.Series):
-            return None
+            return True  # allow Series of scalars
 
         if isinstance(other, pa.ListArray):
             if not length:
-                return None
+                return True
             _length = other.value_lengths()
             if self.value_lengths == _length:
-                return None
+                return True
             else:
                 raise ValueError("Each array length does not match")
 
@@ -473,7 +643,7 @@ class ArrowListArray:
 
     @staticmethod
     def flat_results(func: Callable) -> pd.Series:
-        """Decorator to pack ListArray results in a Series with self._obj index."""  # noqa: D401
+        """Decorator to pack ListArray results in a Series with self._obj index."""
 
         def wrapper(self, *arg, **kw):
             array = func(self, *arg, **kw)
@@ -487,7 +657,7 @@ class ArrowListArray:
 
     @staticmethod
     def pack_results(func: Callable) -> pd.Series:
-        """Decorator to pack results in a Series with same offsets and index as self._obj."""  # noqa: D401
+        """Decorator to pack results in a Series with same offsets and index as self._obj."""
 
         def wrapper(self, *arg, **kw):
             array = func(self, *arg, **kw)
@@ -502,7 +672,7 @@ class ArrowListArray:
 
     @staticmethod
     def expand_results(func: Callable) -> pd.Series:
-        """Decorator to pack results in a flat Series with duplicated self index."""  # noqa: D401
+        """Decorator to pack results in a flat Series with duplicated self index."""
 
         def wrapper(self, *arg, **kw):
             array = func(self, *arg, **kw)
@@ -532,7 +702,8 @@ class ArrowListArray:
     @pack_results
     def equal_offsets(self, other: pa.Array) -> pa.Array:
         """Compare offsets of ListArray Series."""
-        self.validate_other(other, length=False, scalar=False)
+        if not self.validate_other(other, length=False, scalar=False):
+            raise ValueError("Other must be a Series of ListArrays or a ListArray")
 
         array = pa.array(other, from_pandas=True)
         return pc.equal(self.array_indices, _array_indices(array))
@@ -540,7 +711,8 @@ class ArrowListArray:
     @pack_results
     def equal(self, other: pa.Array) -> pa.Array:
         """Return a boolean comparing each sub array with other dataframe."""
-        self.validate_other(other, length=False, scalar=False)
+        if not self.validate_other(other, length=False, scalar=False):
+            raise ValueError("Other must be a Series of ListArrays or a ListArray")
 
         other_array = pa.array(other, from_pandas=True)
 
@@ -565,8 +737,8 @@ class ArrowListArray:
         if isinstance(aggregator, str):
             aggs = [("values", aggregator)]
         elif isinstance(aggregator, list) and all(
-            [isinstance(x, str) for x in aggregator]
-        ):  # noqa: C419
+            isinstance(x, str) for x in aggregator
+        ):
             aggs = [("values", x) for x in aggregator]
         else:
             raise ValueError("aggregator must be a string or a list of strings")
@@ -581,12 +753,21 @@ class ArrowListArray:
             return df.rename(columns={"values_" + x: x for x in aggregator})
         return df["values_" + aggregator]
 
+    def hash(
+        self, dtype: str | pa.DataType = "uint64[pyarrow]", seed: int = 0
+    ) -> pd.Series:
+        """Hash each array to a unique value, taking integer order into account."""
+        return hash_list_array(self._obj, dtype=dtype, seed=seed)
+
     # ------------------------------------------------------------------------------------------
     # math or compare with other array or scalar functions
 
     def _combine(self, other, func: Callable) -> pa.Array:
         """Combine array with other Series, array or scalar based on func pyarrow function."""
-        self.validate_other(other, length=True, scalar=True)
+        if not self.validate_other(other, length=True, scalar=True):
+            raise ValueError(
+                "Other must be a Series of ListArrays, a ListArray or a scalar"
+            )
 
         if isinstance(other, (int, float)):
             other_array = other
@@ -643,20 +824,23 @@ class ArrowListArray:
     @flat_results
     def contains(self, other):
         """Test if array contains other, as a scalar, an array or Series with same size."""
-        self.validate_other(other, length=True, scalar=True)
+        if not self.validate_other(other, length=True, scalar=True):
+            raise ValueError(
+                "Other must be a Series of ListArrays, a ListArray or a scalar"
+            )
 
         if isinstance(other, (int, float)):
             array = self.flat
             mask = _equal(array, other)
 
-        elif isinstance(other, pa.Array | pd.Series):
+        elif isinstance(other, pa.Array | pa.ChunkedArray | pd.Series):
             other_array = _align(pa.array(other, from_pandas=True), self.array)
 
             # replace null by [Null] to avoid dropping during flatten
             array = self.flat
             mask = self._equal(array, other_array)
         else:
-            raise ValueError("Other must be a scalar, a Series or an array")
+            raise TypeError("Other must be a scalar, a Series or an array")
 
         results = pa.table([self.array_indices, mask], names=["keys", "values"])
         return results.group_by("keys").aggregate([("values", "any")])["values_any"]
@@ -664,13 +848,14 @@ class ArrowListArray:
     @flat_results
     def intersects(self, other):
         """Compare values in self and other, both arrays must be sorted."""
-        self.validate_other(other, length=True, scalar=False)
+        if not self.validate_other(other, length=True, scalar=False):
+            raise TypeError("Other must be a Series of ListArrays or a ListArray")
 
         array = pa.array(self, from_pandas=True)
-        if isinstance(other, pa.Array | pd.Series):
+        if isinstance(other, (pa.Array, pa.ChunkedArray, pd.Series)):
             other_array = pa.array(other, from_pandas=True)
         else:
-            raise ValueError("Other must be a Series or an array")
+            raise TypeError("Other must be a Series or an array")
 
         mask1 = pc.less(_get_at(other_array, 0), _get_at(array, -1))
         mask2 = pc.less(_get_at(array, 0), _get_at(other_array, -1))
@@ -688,7 +873,7 @@ class ArrowListArray:
         Return NA if position is higher than array length.
         """
         if not isinstance(position, (int, pa.Array, pd.Series)):
-            raise ValueError("Position must be an integer, an array or a Series")
+            raise TypeError("Position must be an integer, an array or a Series")
         return _get_at(self.array, position)
 
     @pack_results
@@ -819,7 +1004,7 @@ class ArrowListArray:
             pos = pa.repeat(position, len(values))
         elif isinstance(position, pd.Series):
             pos = pa.array(position, from_pandas=True)
-        elif isinstance(position, pa.Array):
+        elif isinstance(position, (pa.Array, pa.ChunkedArray)):
             pos = position
 
         if pc.any(pc.less(pos, 0)):
@@ -913,7 +1098,7 @@ class ArrowListArray:
         elif isinstance(values, pa.Array):
             val_array = values
         else:
-            raise ValueError("Values must be a Series or an Array")
+            raise TypeError("Values must be a Series or an Array")
 
         if inclusive:
             mask = pc.less_equal(_align(val_array, self.array), self.flat)
