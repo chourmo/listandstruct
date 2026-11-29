@@ -1,0 +1,142 @@
+name: Publish conda package
+
+on:
+  push:
+    branches: [master]
+    paths: [pyproject.toml]
+  workflow_dispatch:
+    inputs:
+      build_number:
+        description: Conda build number (increment to correct an existing version)
+        required: true
+        default: "0"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  version:
+    if: github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    outputs:
+      publish: ${{ steps.version.outputs.publish }}
+      build_number: ${{ steps.version.outputs.build_number }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Check version change
+        id: version
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
+          BUILD_NUMBER: ${{ inputs.build_number }}
+        run: |
+          python - <<'PY'
+          import os
+          import subprocess
+          import tomllib
+          from pathlib import Path
+
+          project = tomllib.loads(Path("pyproject.toml").read_text())
+          version = project["project"]["version"]
+          if project["tool"]["pixi"]["package"]["version"] != version:
+              raise SystemExit("Pixi package version must match project.version")
+
+          if os.environ["EVENT_NAME"] == "push":
+              before = os.environ["BEFORE"]
+              if not before or set(before) == {"0"}:
+                  raise SystemExit("Cannot determine the previous commit")
+              previous = subprocess.check_output(
+                  ["git", "show", f"{before}:pyproject.toml"], text=True
+              )
+              old_version = tomllib.loads(previous)["project"]["version"]
+              publish = old_version != version
+              build_number = "0"
+              print(f"Version: {old_version} -> {version}")
+          else:
+              build_number = os.environ["BUILD_NUMBER"]
+              if not build_number.isascii() or not build_number.isdecimal():
+                  raise SystemExit("Build number must be a non-negative integer")
+              publish = True
+              print(f"Manual publication: {version}, build {build_number}")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              print(f"publish={str(publish).lower()}", file=output)
+              print(f"build_number={build_number}", file=output)
+          PY
+
+  build:
+    needs: version
+    if: needs.version.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: prefix-dev/setup-pixi@v0.9.1
+        with:
+          pixi-version: v0.56.0
+          cache: true
+          environments: default
+      - run: pixi install
+      - run: pixi run test
+      - name: Build and test conda package
+        uses: prefix-dev/rattler-build-action@v0.2.39
+        with:
+          recipe-path: recipe.yaml
+          build-args: --experimental -c conda-forge --build-num ${{ needs.version.outputs.build_number }}
+          artifact-name: conda-package
+
+  test-package:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: conda-package
+          path: package
+      - uses: prefix-dev/rattler-build-action@v0.2.39
+        with:
+          setup-only: "true"
+      - name: Install and test the built package
+        shell: bash
+        run: |
+          shopt -s globstar nullglob
+          packages=(package/**/*.conda package/**/*.tar.bz2)
+          if [ "${#packages[@]}" -ne 1 ]; then
+            echo "Expected exactly one conda package, found ${#packages[@]}" >&2
+            exit 1
+          fi
+          rattler-build test -c conda-forge --package-file "${packages[0]}"
+
+  publish:
+    needs: [build, test-package]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: conda-package
+          path: package
+      - uses: prefix-dev/rattler-build-action@v0.2.39
+        with:
+          setup-only: "true"
+      - name: Publish to prefix.dev
+        shell: bash
+        run: |
+          shopt -s globstar nullglob
+          packages=(package/**/*.conda package/**/*.tar.bz2)
+          if [ "${#packages[@]}" -ne 1 ]; then
+            echo "Expected exactly one conda package, found ${#packages[@]}" >&2
+            exit 1
+          fi
+          rattler-build upload prefix --channel urbandev "${packages[0]}"

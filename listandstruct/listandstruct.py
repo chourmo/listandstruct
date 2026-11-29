@@ -73,7 +73,7 @@ def struct_array(df: pd.DataFrame, columns=None, level: int = 0):
     # Simple index
     if not isinstance(df.columns, pd.MultiIndex):
         array = _flat_structarray(df)
-        return pd.Series(array, dtype=pd.ArrowDtype(array.type))
+        return pd.Series(array, index=df.index, dtype=pd.ArrowDtype(array.type))
 
     # Last level: create struct with actual columns
     if level == columns.nlevels - 1:
@@ -89,7 +89,7 @@ def struct_array(df: pd.DataFrame, columns=None, level: int = 0):
         array = pa.StructArray.from_arrays(arrays, names=names, mask=mask)
         if level > 0:
             return array
-        return pd.Series(array, dtype=pd.ArrowDtype(array.type))
+        return pd.Series(array, index=df.index, dtype=pd.ArrowDtype(array.type))
 
 
 @pd.api.extensions.register_series_accessor("structarray")

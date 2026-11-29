@@ -19,4 +19,7 @@ jobs:
           environments: default
 
       - run: pixi install
+      - name: Check package versions
+        run: |
+          pixi run python -c 'import tomllib; p = tomllib.load(open("pyproject.toml", "rb")); assert p["project"]["version"] == p["tool"]["pixi"]["package"]["version"], "Pixi package version must match project.version"'
       - run: pixi run test

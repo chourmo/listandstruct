@@ -1,5 +1,5 @@
 context:
-  version: "0.0.2"
+  version: ${{ load_from_file("pyproject.toml").project.version }}
 
 package:
   name: listandstruct
@@ -17,11 +17,11 @@ build:
 
 requirements:
   host:
-    - python >=3.14
+    - python >=3.11
     - pip
     - hatchling
   run:
-    - python >=3.14
+    - python >=3.11
     - pandas
     - pyarrow
     - numpy

@@ -39,10 +39,10 @@ test = "pytest -q"
 hooks = "pre-commit run --all-files"
 
 [tool.pixi.package.run-dependencies]
-pandas = ">=3.0.2,<4"
-geopandas = ">=1.1.3,<2"
-pyarrow = ">=23,<26"
-scikit-learn = ">=1.8.0,<2"
+python = ">=3.11"
+pandas = "*"
+pyarrow = "*"
+numpy = "*"
 
 [build-system]
 build-backend = "hatchling.build"

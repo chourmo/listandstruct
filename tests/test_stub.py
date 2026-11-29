@@ -18,12 +18,16 @@ def test_struct_array_creation():
     assert isinstance(result.dtype.pyarrow_dtype, pa.StructType)
 
 
-def test_struct_array_preserves_index():
+@pytest.mark.parametrize("nested_columns", [False, True])
+def test_struct_array_preserves_index(nested_columns):
     """Test that struct_array preserves DataFrame index."""
-    df = pd.DataFrame({"a": [1, 2, 3], "b": ["x", "y", "z"]}, index=["i", "j", "k"])
+    index = pd.Index(["i", "j", "i"], name="row")
+    df = pd.DataFrame({"a": [1, 2, 3], "b": ["x", "y", "z"]}, index=index)
+    if nested_columns:
+        df.columns = pd.MultiIndex.from_tuples([("group", "a"), ("group", "b")])
     result = struct_array(df)
 
-    assert list(result.index) == ["i", "j", "k"]
+    pd.testing.assert_index_equal(result.index, index)
 
 
 def test_struct_array_expand():
@@ -149,8 +153,9 @@ def test_list_array_value_lengths():
     lengths = lists.listarray.value_lengths
 
     assert len(lengths) == 2
-    assert lengths[0] == 3
-    assert lengths[1] == 2
+    assert [
+        value.as_py() if isinstance(value, pa.Scalar) else value for value in lengths
+    ] == [3, 2]
 
 
 def test_empty_dataframe_struct():
