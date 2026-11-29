@@ -75,22 +75,3 @@ Open a Python shell:
 ```bash
 pixi run python
 ```
-
-## Prefix publication
-
-The `Publish prefix package` workflow publishes to the `urbandev` prefix.dev
-channel when `[project].version` changes on `master`. Update
-`[tool.pixi.package].version` to the same value. The recipe reads the project
-version directly; tests and package installation checks must pass before upload.
-
-Configure the channel's **Settings > Repository Access** to authorize GitHub
-repository `chourmo/listandstruct`, workflow `publish.yml`, with **Read/write**
-access. The workflow uses OIDC and does not require an API key. `urbandev`
-must be the channel's canonical reference; for a non-primary channel use its
-`namespace/channel` reference in the workflow.
-
-If publication fails for a transient reason, rerun the failed workflow. A
-rerun uses the original commit; after fixing code on `master`, run the workflow
-manually instead. Use build number `0` if the version was not uploaded, or a
-higher build number to publish a correction. Existing artifacts are not
-overwritten.
