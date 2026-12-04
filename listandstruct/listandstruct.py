@@ -10,18 +10,29 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 
+def _to_array(obj) -> pa.Array:
+    """Return obj as a single-chunk pyarrow Array.
+
+    A pandas Series backed by pd.ArrowDtype can hold a multi-chunk
+    ChunkedArray (e.g. after pyarrow.csv.read_csv on a large file);
+    pa.array() then returns a ChunkedArray, which most pyarrow functions
+    used here (concat_arrays, ListArray.from_arrays, .offsets,
+    .value_lengths...) do not accept.
+    """
+    if isinstance(obj, (pa.Array, pa.ChunkedArray)):
+        arr = obj
+    else:
+        arr = pa.array(obj, from_pandas=True)
+    if isinstance(arr, pa.ChunkedArray):
+        arr = arr.combine_chunks()
+    return arr
+
+
 def _array_from_series(df: pd.Series) -> pa.Array:
     """Return a pyarrow array from a pandas Series."""
-    if isinstance(df, pd.Series):
-        _arr = pa.array(df, from_pandas=True)
-    elif isinstance(df, pa.Array):
-        _arr = df
-    else:
+    if not isinstance(df, (pd.Series, pa.Array, pa.ChunkedArray)):
         raise TypeError(f"{df} must be a Series or an Array")
-
-    if isinstance(_arr, pa.ChunkedArray):
-        _arr = _arr.combine_chunks()
-    return _arr
+    return _to_array(df)
 
 
 def _multicolumn_subset(columns, level, column_to_keep):
@@ -111,7 +122,7 @@ class ArrowStructArray:
     def expand(self) -> pd.DataFrame:
         """Convert a Series of StructArray to a DataFrame."""
         index = self._obj.index
-        struct_table = pa.Table.from_struct_array(pa.array(self._obj, from_pandas=True))
+        struct_table = pa.Table.from_struct_array(_to_array(self._obj))
         struct_df = struct_table.to_pandas(types_mapper=pd.ArrowDtype)
         struct_df.index = index
         return struct_df
@@ -156,7 +167,7 @@ def list_array(
     if offsets is None and ids is not None:
         offs = _offsets(ids)
     elif offsets is not None and _is_list_series(offsets):
-        offs = pa.array(offsets, from_pandas=True).offsets
+        offs = _to_array(offsets).offsets
     elif offsets is not None and isinstance(offsets, pa.Array):
         offs = offsets
     else:
@@ -342,14 +353,14 @@ def _offsets(df: pd.Series | pd.DataFrame) -> pa.Array:
 
     # NEW: pure PyArrow — compare arr[i] with arr[i-1] directly, no pandas
     if isinstance(df, pd.DataFrame):
-        columns = [pa.array(df[col], from_pandas=True) for col in df.columns]
+        columns = [_to_array(df[col]) for col in df.columns]
         changes = pc.fill_null(pc.not_equal(columns[0][1:], columns[0][:-1]), True)
         for col in columns[1:]:
             changes = pc.or_(
                 changes, pc.fill_null(pc.not_equal(col[1:], col[:-1]), True)
             )
     else:
-        arr = pa.array(df, from_pandas=True)
+        arr = _to_array(df)
         changes = pc.fill_null(pc.not_equal(arr[1:], arr[:-1]), True)
 
     indices = pa.arange(1, n)
@@ -492,7 +503,7 @@ def _get_at(array: pa.Array, position: int | pa.Array | pd.Series) -> pa.Array:
     if isinstance(position, pd.Series):
         df = position.copy()
         df.loc[df < 0] = df + lengths
-        new_pos = pa.array(df, from_pandas=True)
+        new_pos = _to_array(df)
 
     elif isinstance(position, (pa.Array, pa.ChunkedArray)):
         negative_pos = pc.add(lengths, position)
@@ -539,7 +550,7 @@ class ArrowListArray:
     @cached_property
     def array(self):
         """Pyarrow Array of pandas Series."""
-        return pa.array(self._obj, from_pandas=True)
+        return _to_array(self._obj)
 
     @cached_property
     def flat(self):
@@ -617,7 +628,7 @@ class ArrowListArray:
         if isinstance(other, pd.Series) and _is_list_series(other):
             if not length:
                 return True
-            _length = pa.array(other, from_pandas=True).value_lengths()
+            _length = _to_array(other).value_lengths()
             if self.value_lengths == _length:
                 return True
             else:
@@ -705,7 +716,7 @@ class ArrowListArray:
         if not self.validate_other(other, length=False, scalar=False):
             raise ValueError("Other must be a Series of ListArrays or a ListArray")
 
-        array = pa.array(other, from_pandas=True)
+        array = _to_array(other)
         return pc.equal(self.array_indices, _array_indices(array))
 
     @pack_results
@@ -714,7 +725,7 @@ class ArrowListArray:
         if not self.validate_other(other, length=False, scalar=False):
             raise ValueError("Other must be a Series of ListArrays or a ListArray")
 
-        other_array = pa.array(other, from_pandas=True)
+        other_array = _to_array(other)
 
         _same_indices = _similar_arrays(self.array, other_array)
         _same_values = _equal(self.flat, _flatten(other_array))
@@ -723,8 +734,13 @@ class ArrowListArray:
 
     @pack_results
     def isna(self):
-        """Return a ListArray mask where values are not null."""
+        """Return a ListArray mask, True where values are null."""
         return pc.is_null(self.flat)
+
+    @pack_results
+    def notna(self):
+        """Return a ListArray mask, True where values are not null."""
+        return pc.is_valid(self.flat)
 
     # ------------------------------------------------------------------------------------------
     # math functions
@@ -746,7 +762,10 @@ class ArrowListArray:
         grped = table.group_by("keys", use_threads=True).aggregate(aggs)
         grped = grped.sort_by("keys")  # group_by returns rows in random order
 
-        df = grped.remove_column(0).to_pandas(types_mapper=pd.ArrowDtype)
+        # empty lists have no group: reindex on all list positions, so that
+        # they get a null value and the result stays aligned with self
+        df = grped.to_pandas(types_mapper=pd.ArrowDtype).set_index("keys")
+        df = df.reindex(range(len(self.array)))
         df.index = self.index
 
         if isinstance(aggregator, list):
@@ -778,9 +797,9 @@ class ArrowListArray:
         elif isinstance(other, pa.Array):
             other_array = pa.array(other)
         elif _is_list_series(other):
-            other_array = _flatten(pa.array(other, from_pandas=True))
+            other_array = _flatten(_to_array(other))
         elif isinstance(other, pd.Series):
-            other_array = _align(pa.array(other, from_pandas=True), self.array)
+            other_array = _align(_to_array(other), self.array)
         else:
             raise ValueError("Other type cannot be used")
 
@@ -834,7 +853,7 @@ class ArrowListArray:
             mask = _equal(array, other)
 
         elif isinstance(other, pa.Array | pa.ChunkedArray | pd.Series):
-            other_array = _align(pa.array(other, from_pandas=True), self.array)
+            other_array = _align(_to_array(other), self.array)
 
             # replace null by [Null] to avoid dropping during flatten
             array = self.flat
@@ -848,12 +867,12 @@ class ArrowListArray:
     @flat_results
     def intersects(self, other):
         """Compare values in self and other, both arrays must be sorted."""
-        if not self.validate_other(other, length=True, scalar=False):
+        if not self.validate_other(other, length=False, scalar=False):
             raise TypeError("Other must be a Series of ListArrays or a ListArray")
 
-        array = pa.array(self, from_pandas=True)
+        array = self.array
         if isinstance(other, (pa.Array, pa.ChunkedArray, pd.Series)):
-            other_array = pa.array(other, from_pandas=True)
+            other_array = _to_array(other)
         else:
             raise TypeError("Other must be a Series or an array")
 
@@ -905,7 +924,7 @@ class ArrowListArray:
 
         flat_indices = self.flat_inner_indices
         if end is not None:
-            end_array = _align(pa.array(end), self.array)
+            end_array = _align(_to_array(end), self.array)
             if inclusive in {"start", "both"}:
                 mask = pc.less_equal(flat_indices, end_array)
             else:
@@ -914,7 +933,7 @@ class ArrowListArray:
             mask = None
 
         if start is not None:
-            start_array = _align(pa.array(start), self.array)
+            start_array = _align(_to_array(start), self.array)
             if mask is None and inclusive in {"start", "both"}:
                 mask = pc.greater_equal(flat_indices, start_array)
             elif mask is None:
@@ -922,7 +941,7 @@ class ArrowListArray:
             else:
                 mask = pc.and_(mask, pc.greater_equal(flat_indices, start_array))
 
-        new_index = _align(pa.array(self.index, from_pandas=True), self.array)
+        new_index = _align(_to_array(self.index), self.array)
         new_index = new_index.filter(mask)
         new_offsets = _offsets(pd.Series(self.array_indices.filter(mask)))
         new_values = self.flat.filter(mask)
@@ -936,7 +955,7 @@ class ArrowListArray:
     @pack_results
     def match(self, other, direction="forward"):
         """Return values from other array that are closest to each value in each array."""
-        other_array = pa.array(other, from_pandas=True)
+        other_array = _to_array(other)
 
         if direction == "forward":
             side = "left"
@@ -974,12 +993,12 @@ class ArrowListArray:
 
     def filter(self, mask):
         """Filter by mask boolean listarray."""
-        flat_mask = _flatten(pa.array(mask, from_pandas=True))
+        flat_mask = _flatten(_to_array(mask))
         array_indices = self.array_indices.filter(flat_mask)
         ref = self.flat.filter(flat_mask)
 
         # mask index
-        base_index = _align(pa.array(self.index, from_pandas=True), self.array)
+        base_index = _align(_to_array(self.index), self.array)
         base_index = pc.unique(base_index.filter(flat_mask))
 
         offsets = _offsets(
@@ -1003,7 +1022,7 @@ class ArrowListArray:
         if isinstance(position, int):
             pos = pa.repeat(position, len(values))
         elif isinstance(position, pd.Series):
-            pos = pa.array(position, from_pandas=True)
+            pos = _to_array(position)
         elif isinstance(position, (pa.Array, pa.ChunkedArray)):
             pos = position
 
@@ -1059,8 +1078,8 @@ class ArrowListArray:
     @flat_results
     def interpolation_ratio(self, position, values):
         """Linearly interpolate between position and previous position if values were inserted."""
-        pos_array = pa.array(position)
-        values_array = pa.array(values)
+        pos_array = _to_array(position)
+        values_array = _to_array(values)
 
         if pc.any(pc.equal(pos_array, self.value_lengths)):
             raise NotImplementedError("Insertion after last position")
@@ -1075,8 +1094,8 @@ class ArrowListArray:
     @flat_results
     def interpolate(self, position, ratio):
         """Linearly interpolate a value at position based on ratio, return na for first position."""
-        pos_array = pa.array(position, from_pandas=True)
-        ratio_array = pa.array(ratio, from_pandas=True)
+        pos_array = _to_array(position)
+        ratio_array = _to_array(ratio)
 
         if pc.any(pc.equal(pos_array, self.value_lengths)):
             raise NotImplementedError("Interpolation after last position")
@@ -1094,7 +1113,7 @@ class ArrowListArray:
     def search_sorted(self, values, inclusive=True):
         """Return position in sorted ListArray that value must be inserted to maintain order."""
         if isinstance(values, pd.Series):
-            val_array = pa.array(values, from_pandas=True)
+            val_array = _to_array(values)
         elif isinstance(values, pa.Array):
             val_array = values
         else:
