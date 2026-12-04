@@ -419,9 +419,11 @@ def _array_indices(array: pa.Array) -> pa.Array:
 def _inner_indices(array: pa.Array, as_list: bool = False) -> pa.Array:
     """Return an array or a listarray with values from 0 to length of each array."""
     final_size = len(array.value_parent_indices())
-    value_lengths = array.value_lengths().cast("int64")
-    sub_lengths = pc.cumulative_sum(value_lengths)[:-1]
-    sub_lengths = pa.concat_arrays([pa.array([0], type=sub_lengths.type), sub_lengths])
+    # null lists have no values: count them as empty
+    value_lengths = pc.fill_null(array.value_lengths().cast("int64"), 0)
+    # start position of each list in the flat values (exclusive cumulative
+    # sum), also correct for an empty array
+    sub_lengths = pc.subtract(pc.cumulative_sum(value_lengths), value_lengths)
     shift = _align_to_lengths(sub_lengths, value_lengths)
     indices = pa.arange(0, final_size)
     indices = pc.subtract(indices, shift)
@@ -442,6 +444,12 @@ def _similar_arrays(arr1: pa.Array, arr2: pa.Array) -> pa.Array:
     return pc.equal(_array_indices(arr1), _array_indices(arr2))
 
 
+def _max_or_zero(value) -> int:
+    """Integer value of a max scalar, 0 if it is null (empty or all null array)."""
+    value = value.as_py() if isinstance(value, pa.Scalar) else value
+    return 0 if value is None else int(value)
+
+
 def _equal(arr1: pa.Array, arr2: pa.Array) -> pa.Array:
     """Test equality of arrays with nulls, if null on both side returns True, else False."""
     if isinstance(arr1, pa.ListArray):
@@ -452,7 +460,8 @@ def _equal(arr1: pa.Array, arr2: pa.Array) -> pa.Array:
         max2 = pc.max(arr2.flatten())
     else:
         max2 = pc.max(arr2)
-    dummy = max(int(max1), int(max2)) + 1
+    # max is null for empty or all null arrays
+    dummy = max(_max_or_zero(max1), _max_or_zero(max2)) + 1
     arr1_filled, _ = _fill_nulls(arr1, dummy)
     arr2_filled, _ = _fill_nulls(arr2, dummy)
 
@@ -524,6 +533,8 @@ def _get_at(array: pa.Array, position: int | pa.Array | pd.Series) -> pa.Array:
     new_pos = pc.add(cum_lengths[0:-1], new_pos)
 
     array = _flatten(array)
+    if len(array) == 0:  # only empty lists: no value to take
+        return pa.nulls(len(new_pos), type=array.type)
     array = array.take(new_pos)
 
     return pc.if_else(overflow_mask, pa.nulls(len(array), type=array.type), array)
@@ -703,12 +714,17 @@ class ArrowListArray:
         """Flatten to a scalar array, keeping null values (pyarrow drops them)."""
         return self.flat
 
-    @flat_results
     def inner_indices(self, as_list=False):
-        """Return an Array of inner indices."""
+        """Return the position of each value in its list.
+
+        As a ListArray Series with the same index if as_list, else as a flat
+        Series with the index of each value's list, as flatten.
+        """
         if as_list:
-            return _inner_indices(self.array, as_list=True)
-        return self.flat_inner_indices
+            return self.flat_results(lambda obj: _inner_indices(obj.array, as_list=True))(
+                self
+            )
+        return self.expand_results(lambda obj: obj.flat_inner_indices)(self)
 
     @pack_results
     def equal_offsets(self, other: pa.Array) -> pa.Array:
@@ -857,12 +873,18 @@ class ArrowListArray:
 
             # replace null by [Null] to avoid dropping during flatten
             array = self.flat
-            mask = self._equal(array, other_array)
+            mask = _equal(array, other_array)
         else:
             raise TypeError("Other must be a scalar, a Series or an array")
 
         results = pa.table([self.array_indices, mask], names=["keys", "values"])
-        return results.group_by("keys").aggregate([("values", "any")])["values_any"]
+        results = results.group_by("keys").aggregate([("values", "any")])
+
+        # empty lists have no group and contain nothing: False
+        found = np.zeros(len(self.array), dtype=bool)
+        keys = results["keys"].to_numpy()
+        found[keys] = pc.fill_null(results["values_any"], False).to_numpy()
+        return pa.array(found)
 
     @flat_results
     def intersects(self, other):
@@ -943,7 +965,8 @@ class ArrowListArray:
 
         new_index = _align(_to_array(self.index), self.array)
         new_index = new_index.filter(mask)
-        new_offsets = _offsets(pd.Series(self.array_indices.filter(mask)))
+        kept = self.array_indices.filter(mask)
+        new_offsets = _offsets(pd.Series(kept, dtype=pd.ArrowDtype(kept.type)))
         new_values = self.flat.filter(mask)
 
         array = pa.ListArray.from_arrays(values=new_values, offsets=new_offsets)
@@ -964,11 +987,14 @@ class ArrowListArray:
         else:
             raise ValueError("Direction must be either forward or backward")
 
+        if len(self.array) == 0:
+            return self.flat
+
         df = pd.Series(self.array).to_frame("_right")
         df["_left"] = other_array
         df = pd.Series(np.unstack(df.to_numpy()), index=self.index)
-        max1 = int(pc.max(self.array.flatten()))
-        max2 = int(pc.max(other_array.flatten()))
+        max1 = _max_or_zero(pc.max(self.array.flatten()))
+        max2 = _max_or_zero(pc.max(other_array.flatten()))
         dummy = max(max1, max2) + 1
 
         def _match_func(array, side, dummy):
@@ -1065,10 +1091,13 @@ class ArrowListArray:
         final_take = pc.if_else(mask, final_take, take_above)
 
         # map original data to new format, select values at position
-        final_res = self.flat.take(final_take)
-        final_res = pc.if_else(
-            pc.equal(final_indices, final_pos), final_values, final_res
-        )
+        if len(self.flat) == 0:  # only empty lists: results are the values
+            final_res = final_values
+        else:
+            final_res = self.flat.take(final_take)
+            final_res = pc.if_else(
+                pc.equal(final_indices, final_pos), final_values, final_res
+            )
 
         # new offsets
         offsets = pc.add(self.offsets, pa.arange(0, self.length + 1))

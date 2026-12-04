@@ -2,7 +2,7 @@
 name = "listandstruct"
 description = "Helpers for pandas and pyarrow list/struct arrays"
 license = "MIT"
-version = "0.6.0"
+version = "0.6.1"
 readme = "README.md"
 authors = [{ name = "chourmo", email = "vincenttinet@icloud.com"}]
 requires-python = ">=3.11"
@@ -26,7 +26,7 @@ numpy = ">=2.4.6,<3"
 
 [tool.pixi.package]
 name = "listandstruct"
-version = "0.6.0"
+version = "0.6.1"
 
 [tool.pixi.package.build]
 backend = { name = "pixi-build-python", version = "0.*" }
