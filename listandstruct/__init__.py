@@ -7,6 +7,7 @@ from listandstruct.listandstruct import (
     is_list,
     is_struct,
     list_array,
+    mask_to_na,
     struct_array,
 )
 
@@ -17,5 +18,6 @@ __all__ = [
     "is_list",
     "is_struct",
     "list_array",
+    "mask_to_na",
     "struct_array",
 ]

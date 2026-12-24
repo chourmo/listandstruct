@@ -62,6 +62,20 @@ first = lists.listarray.get(0)  # First element of each array
 last = lists.listarray.get(-1)  # Last element of each array
 ```
 
+### Masking
+
+`mask_to_na` replaces values by NA where a mask is True (NA in the mask meaning
+False). On a pyarrow list array, only the validity bitmap is rebuilt, without
+copying the values:
+
+```python
+from listandstruct import mask_to_na
+
+masked = mask_to_na(lists, [False, True])
+# Output: 0    [1, 2, 3]
+#         1    <NA>
+```
+
 ## Development
 
 Run tests:
