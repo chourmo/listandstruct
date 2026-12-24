@@ -187,6 +187,47 @@ def list_array(
     return pd.Series(data=array, dtype=dtype)
 
 
+def mask_to_na(df, mask) -> pd.Series:
+    """Replace values by Na where mask is True, Na in mask meaning False.
+
+    For a pyarrow list array, only the validity bitmap is rebuilt: the values are
+    not copied, which is much faster than a replacement; the nulls already in the
+    array are kept.
+
+    Arguments:
+        df : a pandas Series, or a pyarrow Array or ChunkedArray
+        mask : boolean pandas Series, pyarrow Array or ChunkedArray, numpy array or
+            list, of the length of df
+
+    Return:
+        a pandas Series, with the index of df if df is a Series, pyarrow backed if
+        df is
+    """
+    if isinstance(df, pd.Series) and not isinstance(df.dtype, pd.ArrowDtype):
+        res = df.copy()
+        res.loc[pd.Series(mask, index=df.index).fillna(False).astype(bool)] = pd.NA
+        return res
+    if not isinstance(df, pd.Series | pa.Array | pa.ChunkedArray):
+        raise TypeError("df must be a pandas Series or a pyarrow Array")
+
+    array = _to_array(df)
+    mask_array = _to_array(mask)
+    if not pa.types.is_boolean(mask_array.type):
+        mask_array = mask_array.cast(pa.bool_())
+    mask_array = pc.fill_null(mask_array, False)
+
+    if isinstance(array, pa.ListArray | pa.LargeListArray):
+        mask_array = pc.or_(mask_array, array.is_null())
+        res = type(array).from_arrays(array.offsets, array.values, mask=mask_array)
+    else:
+        res = pc.if_else(mask_array, pa.scalar(None, type=array.type), array)
+
+    res = res.to_pandas(types_mapper=pd.ArrowDtype)
+    if isinstance(df, pd.Series):
+        res.index = df.index
+    return res
+
+
 def hash_list_array(
     df: pd.Series | pa.Array | pa.ChunkedArray,
     dtype: str | pa.DataType = "uint64[pyarrow]",
