@@ -6,7 +6,7 @@ version = "0.6.2"
 readme = "README.md"
 authors = [{ name = "chourmo", email = "vincenttinet@icloud.com"}]
 requires-python = ">=3.11"
-dependencies = ["pandas", "pyarrow", "numpy"]
+dependencies = ["pandas>=3.0.3,<4", "pyarrow>=24.0.0,<27", "numpy>=2.4.0,<3"]
 
 [tool.pixi.workspace]
 channels = ["conda-forge"]
@@ -19,6 +19,7 @@ pre-commit = ">=4.7.0, <5"
 pytest = ">=9.2.0, <10"
 
 [tool.pixi.dependencies]
+ruff = ">=0.17.8,<0.18"
 python = ">=3.11,<3.16"
 pandas = ">=3.1.2,<4"
 pyarrow = ">=26.0.1,<27"
@@ -35,15 +36,40 @@ backend = { name = "pixi-build-python", version = "0.*" }
 hatchling = "==1.26.3"
 
 [tool.pixi.tasks]
+lint = "ruff check listandstruct tests"
+format = "ruff format listandstruct tests"
 test = "pytest -q"
 hooks = "pre-commit run --all-files"
 
 [tool.pixi.package.run-dependencies]
 python = ">=3.11"
-pandas = "*"
-pyarrow = "*"
-numpy = "*"
+pandas = ">=3.0.3,<4"
+pyarrow = ">=24.0.0,<27"
+numpy = ">=2.4.0,<3"
 
 [build-system]
 build-backend = "hatchling.build"
 requires = ["hatchling"]
+
+# the oldest supported versions, tested by the CI: the lower bounds of the
+# run-dependencies
+[tool.pixi.feature.oldest.dependencies]
+python = "3.11.*"
+pandas = "3.0.3.*"
+pyarrow = "24.0.0.*"
+numpy = "2.4.0.*"
+pytest = ">=9.2.0,<10"
+
+[tool.pixi.feature.oldest.pypi-dependencies]
+listandstruct = { path = ".", editable = true }
+
+[tool.pixi.environments]
+oldest = { features = ["oldest"], no-default-feature = true }
+
+[tool.ruff]
+line-length = 88
+target-version = "py311"
+
+[tool.ruff.lint]
+# pycodestyle, pyflakes, import sorting, bugbear, pyupgrade
+select = ["E", "W", "F", "I", "B", "UP"]

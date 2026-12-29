@@ -228,7 +228,7 @@ def test_hash_list_array_accessor():
 
 
 def test_hash_list_array_fixed_size_and_large_list():
-    """Test FixedSizeListArray and LargeListArray produce the same hashes as ListArray."""
+    """FixedSizeListArray and LargeListArray give the same hashes as ListArray."""
     base = pa.array([[1, 2], [2, 1], [1, 2]], type=pa.list_(pa.int64()))
     fixed = pa.array([[1, 2], [2, 1], [1, 2]], type=pa.list_(pa.int64(), 2))
     large = pa.array([[1, 2], [2, 1], [1, 2]], type=pa.large_list(pa.int64()))
