@@ -69,14 +69,20 @@ def _flat_structarray(
 
 
 def struct_array(df: pd.DataFrame, columns=None, level: int = 0):
-    """Recursively construct a struct array from a dataframe with MultiIndex columns. Each level of the MultiIndex becomes a nested struct in the resulting Arrow StructArray.
+    """Recursively construct a struct array from a dataframe with MultiIndex columns.
+
+    Each level of the MultiIndex becomes a nested struct in the resulting Arrow
+    StructArray.
 
     Args:
         df (pd.DataFrame): The input DataFrame with MultiIndex columns.
-        columns (pd.MultiIndex, optional): The MultiIndex columns to process. If None, the function uses df.columns.
-        level (int, optional): The current level of the MultiIndex being processed. Defaults to 0.
+            columns (pd.MultiIndex, optional): The MultiIndex columns to process.
+                If None, the function uses df.columns.
+            level (int, optional): The current level of the MultiIndex being processed.
+                Defaults to 0.
     Returns:
-        pd.Series: A Series containing the nested StructArray, with dtype set to ArrowDtype.
+            pd.Series: A Series containing the nested StructArray, with dtype set to
+                ArrowDtype.
     """
     if columns is None:
         columns = df.columns
@@ -233,7 +239,9 @@ def hash_list_array(
     dtype: str | pa.DataType = "uint64[pyarrow]",
     seed: int = 0,
 ) -> pd.Series | pa.Array:
-    """Hash a ListArray of int32 or int64 values so that each list has a unique value, taking integer order into account.
+    """Hash a ListArray of int32 or int64 values.
+
+    Each list has a unique value, taking integer order into account.
 
     int32/uint32 and int64/uint64 values are hashed directly from their native
     byte width; other integer widths are cast to int64 first. Lists that only
@@ -353,9 +361,7 @@ def hash_list_array(
         res_arr = pa.array(hashes, type=pa.uint64())
 
     if is_series:
-        series_dtype = (
-            pd.ArrowDtype(dtype) if isinstance(dtype, pa.DataType) else dtype
-        )
+        series_dtype = pd.ArrowDtype(dtype) if isinstance(dtype, pa.DataType) else dtype
         return pd.Series(pd.arrays.ArrowExtensionArray(res_arr), index=index).astype(
             series_dtype
         )
@@ -441,7 +447,9 @@ def _fill_nulls(
 
 
 def _flatten(array: pa.Array) -> pa.Array:
-    """Return a flattened list array preserving top level nulls, as pyarrow silently drops them."""
+    """Return a flattened list array preserving top level nulls.
+
+    pyarrow silently drops them."""
     arr2, dummy = _fill_nulls(array)
 
     arr2 = arr2.flatten()
@@ -492,7 +500,7 @@ def _max_or_zero(value) -> int:
 
 
 def _equal(arr1: pa.Array, arr2: pa.Array) -> pa.Array:
-    """Test equality of arrays with nulls, if null on both side returns True, else False."""
+    """Test equality of arrays with nulls: True if null on both sides, else False."""
     if isinstance(arr1, pa.ListArray):
         max1 = pc.max(arr1.flatten())
     else:
@@ -701,7 +709,7 @@ class ArrowListArray:
             "Other must be a scalar, a Series of ListArrays or a ListArray"
         )
 
-    # ------------------------------------------------------------------------------------------
+    # ----------------------------------------------------------------------------------
     # decorators to pack results
 
     @staticmethod
@@ -720,7 +728,7 @@ class ArrowListArray:
 
     @staticmethod
     def pack_results(func: Callable) -> pd.Series:
-        """Decorator to pack results in a Series with same offsets and index as self._obj."""
+        """Pack results in a Series with same offsets and index as self._obj."""
 
         def wrapper(self, *arg, **kw):
             array = func(self, *arg, **kw)
@@ -747,7 +755,7 @@ class ArrowListArray:
 
         return wrapper
 
-    # ------------------------------------------------------------------------------------------
+    # ----------------------------------------------------------------------------------
     # base data functions
 
     @expand_results
@@ -762,9 +770,9 @@ class ArrowListArray:
         Series with the index of each value's list, as flatten.
         """
         if as_list:
-            return self.flat_results(lambda obj: _inner_indices(obj.array, as_list=True))(
-                self
-            )
+            return self.flat_results(
+                lambda obj: _inner_indices(obj.array, as_list=True)
+            )(self)
         return self.expand_results(lambda obj: obj.flat_inner_indices)(self)
 
     @pack_results
@@ -799,7 +807,7 @@ class ArrowListArray:
         """Return a ListArray mask, True where values are not null."""
         return pc.is_valid(self.flat)
 
-    # ------------------------------------------------------------------------------------------
+    # ----------------------------------------------------------------------------------
     # math functions
 
     def aggregate(self, aggregator: str | list[str]):
@@ -835,11 +843,11 @@ class ArrowListArray:
         """Hash each array to a unique value, taking integer order into account."""
         return hash_list_array(self._obj, dtype=dtype, seed=seed)
 
-    # ------------------------------------------------------------------------------------------
+    # ----------------------------------------------------------------------------------
     # math or compare with other array or scalar functions
 
     def _combine(self, other, func: Callable) -> pa.Array:
-        """Combine array with other Series, array or scalar based on func pyarrow function."""
+        """Combine array with other Series, array or scalar with a pyarrow function."""
         if not self.validate_other(other, length=True, scalar=True):
             raise ValueError(
                 "Other must be a Series of ListArrays, a ListArray or a scalar"
@@ -899,7 +907,7 @@ class ArrowListArray:
 
     @flat_results
     def contains(self, other):
-        """Test if array contains other, as a scalar, an array or Series with same size."""
+        """Test if array contains other: a scalar, an array or Series of same size."""
         if not self.validate_other(other, length=True, scalar=True):
             raise ValueError(
                 "Other must be a Series of ListArrays, a ListArray or a scalar"
@@ -944,7 +952,7 @@ class ArrowListArray:
 
         return pc.or_(mask1, mask2)
 
-    # ------------------------------------------------------------------------------------------
+    # ----------------------------------------------------------------------------------
     # query listarray
 
     @flat_results
@@ -1018,7 +1026,7 @@ class ArrowListArray:
 
     @pack_results
     def match(self, other, direction="forward"):
-        """Return values from other array that are closest to each value in each array."""
+        """Return values from other array that are closest to the ones of each array."""
         other_array = _to_array(other)
 
         if direction == "forward":
@@ -1079,7 +1087,9 @@ class ArrowListArray:
 
     @pack_results
     def replace(self, to_replace, new_values):
-        """Replace values by value in each array, both can be scalar or same sized arrays/series."""
+        """Replace values by value in each array.
+
+        Both can be scalar or same sized arrays or series."""
         return pc.if_else(pc.equal(self.flat, to_replace), new_values, self.flat)
 
     def insert(self, values, position):
@@ -1107,7 +1117,7 @@ class ArrowListArray:
 
         # inner array indices in final format
         full_indices = pa.arange(0, len(final_pos))
-        # OLD: .tolist() materialises entire array to Python before passing to pa.array()
+        # OLD: .tolist() materialises the whole array to Python before pa.array()
         # shift = pc.cumulative_sum(pa.array([0, *final_lengths.tolist()]))[:-1]
         # NEW: build the prepended array in PyArrow without materialising to Python
         shift = pc.cumulative_sum(
@@ -1147,7 +1157,7 @@ class ArrowListArray:
 
     @flat_results
     def interpolation_ratio(self, position, values):
-        """Linearly interpolate between position and previous position if values were inserted."""
+        """Interpolate between position and previous one if values were inserted."""
         pos_array = _to_array(position)
         values_array = _to_array(values)
 
@@ -1163,7 +1173,7 @@ class ArrowListArray:
 
     @flat_results
     def interpolate(self, position, ratio):
-        """Linearly interpolate a value at position based on ratio, return na for first position."""
+        """Interpolate a value at position from a ratio, NA for the first position."""
         pos_array = _to_array(position)
         ratio_array = _to_array(ratio)
 
@@ -1181,7 +1191,7 @@ class ArrowListArray:
         return values
 
     def search_sorted(self, values, inclusive=True):
-        """Return position in sorted ListArray that value must be inserted to maintain order."""
+        """Position in sorted ListArray to insert value to maintain order."""
         if isinstance(values, pd.Series):
             val_array = _to_array(values)
         elif isinstance(values, pa.Array):

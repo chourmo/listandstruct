@@ -48,8 +48,12 @@ def test_hash_list_array_chunked(values, ids):
     lists = list_array(values, ids=ids)
     chunked_lists = pd.Series(
         pd.arrays.ArrowExtensionArray(
-            pa.chunked_array([lists.array._pa_array.combine_chunks()[:2],
-                              lists.array._pa_array.combine_chunks()[2:]])
+            pa.chunked_array(
+                [
+                    lists.array._pa_array.combine_chunks()[:2],
+                    lists.array._pa_array.combine_chunks()[2:],
+                ]
+            )
         )
     )
     assert hash_list_array(chunked_lists).tolist() == hash_list_array(lists).tolist()
@@ -93,7 +97,9 @@ def test_aggregate_with_empty_lists():
 
 
 def test_isna_notna_with_filter():
-    lists = pd.Series(pd.arrays.ArrowExtensionArray(pa.array([[1, None], [None, 3, 4]])))
+    lists = pd.Series(
+        pd.arrays.ArrowExtensionArray(pa.array([[1, None], [None, 3, 4]]))
+    )
     assert lists.listarray.isna().tolist() == [[False, True], [True, False, False]]
     kept = lists.listarray.filter(lists.listarray.notna())
     assert kept.tolist() == [[1], [3, 4]]
